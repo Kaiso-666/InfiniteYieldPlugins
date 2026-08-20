@@ -1,0 +1,414 @@
+local Plugin = {
+    ["PluginName"] = "Gojo Ascend (100% FE)",
+    ["PluginDescription"] = "Gojo's Honored One Ascending Levitation with full FE server replication via AlignPosition & Netless.",
+    ["Commands"] = {
+        ["gojoascend"] = {
+            ["ListName"] = "gojoascend / gojo / ascend",
+            ["Description"] = "Starts Gojo's floating Honored One animation and flight (100% FE).",
+            ["Aliases"] = {"gojo", "ascend", "honoredone"},
+            ["Function"] = function(args, speaker)
+                StartGojoAscend()
+            end
+        },
+        ["ungojoascend"] = {
+            ["ListName"] = "ungojoascend / ungojo / unascend",
+            ["Description"] = "Stops the Gojo ascend animation and cleans up.",
+            ["Aliases"] = {"ungojo", "unascend", "stopgojo"},
+            ["Function"] = function(args, speaker)
+                StopGojoAscend()
+            end
+        }
+    }
+}
+
+-- [[ Core Services ]] --
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local sethidden = sethiddenproperty or set_hidden_property or set_hidden_prop or function() end
+
+-- [[ Settings & Netless Config ]] --
+local netlessVelocity = Vector3.new(-17.7, 0, -17.7) -- Classic FE netless velocity
+local FloatHeight = 12
+local FlySpeed = 24
+local VerticalSpeed = 16
+
+-- [[ State Variables ]] --
+local IsRunning = false
+local HeartbeatConn = nil
+local SteppedConn = nil
+local MobileGui = nil
+local Ascending = false
+local Descending = false
+local AlignmentUpdaters = {}
+local AnchorPart = nil
+
+-- [[ Notifications ]] --
+local function notify(title, text)
+    pcall(function()
+        if typeof(_G.notify) == "function" then
+            _G.notify(title, text, 5)
+        else
+            game:GetService("StarterGui"):SetCore("SendNotification", {
+                Title = title,
+                Text = text,
+                Duration = 5
+            })
+        end
+    end)
+end
+
+-- [[ FE Constraint Alignment Engine ]] --
+local function CreateAlignment(limb, targetParent)
+    local att0 = Instance.new("Attachment")
+    att0.Name = limb.Name .. "_TargetAtt"
+    att0.Parent = targetParent
+
+    local att1 = Instance.new("Attachment")
+    att1.Name = limb.Name .. "_LimbAtt"
+    att1.Parent = limb
+
+    -- AlignPosition (FE Physics Position Sync)
+    local pos = Instance.new("AlignPosition")
+    pos.Name = limb.Name .. "_AlignPos"
+    pos.Attachment0 = att1
+    pos.Attachment1 = att0
+    pos.RigidityEnabled = false
+    pos.MaxForce = 9e9
+    pos.MaxVelocity = math.huge
+    pos.Responsiveness = 200
+    pos.ReactionForceEnabled = false
+    pos.Parent = targetParent
+
+    -- AlignOrientation (FE Physics Rotation Sync)
+    local rot = Instance.new("AlignOrientation")
+    rot.Name = limb.Name .. "_AlignRot"
+    rot.Attachment0 = att1
+    rot.Attachment1 = att0
+    rot.RigidityEnabled = false
+    rot.MaxTorque = 9e9
+    rot.MaxAngularVelocity = math.huge
+    rot.Responsiveness = 200
+    rot.ReactionTorqueEnabled = false
+    rot.Parent = targetParent
+
+    limb.Massless = true
+
+    return function(targetWorldCF)
+        att0.WorldCFrame = targetWorldCF
+    end
+end
+
+-- [[ Mobile Touch Control HUD ]] --
+local function CreateMobileControls()
+    if MobileGui then MobileGui:Destroy() end
+
+    local ScreenGui = Instance.new("ScreenGui")
+    ScreenGui.Name = "GojoMobileHUD"
+    ScreenGui.ResetOnSpawn = false
+    ScreenGui.DisplayOrder = 999999
+
+    local parentTarget = (gethui and gethui()) or (syn and syn.protect_gui and (function(g) syn.protect_gui(g) return CoreGui end)(ScreenGui)) or CoreGui or LocalPlayer:WaitForChild("PlayerGui")
+    ScreenGui.Parent = parentTarget
+    MobileGui = ScreenGui
+
+    -- Container Frame
+    local Frame = Instance.new("Frame")
+    Frame.Name = "ControlFrame"
+    Frame.Size = UDim2.new(0, 160, 0, 190)
+    Frame.Position = UDim2.new(0.82, -10, 0.45, 0)
+    Frame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+    Frame.BackgroundTransparency = 0.2
+    Frame.BorderSizePixel = 0
+    Frame.Active = true
+    Frame.Parent = ScreenGui
+
+    local Corner = Instance.new("UICorner")
+    Corner.CornerRadius = UDim.new(0, 10)
+    Corner.Parent = Frame
+
+    -- Title Bar
+    local Title = Instance.new("TextLabel")
+    Title.Size = UDim2.new(1, 0, 0, 28)
+    Title.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+    Title.Text = "⚡ GOJO CONTROLS (FE)"
+    Title.TextColor3 = Color3.fromRGB(150, 210, 255)
+    Title.Font = Enum.Font.SourceSansBold
+    Title.TextSize = 13
+    Title.BorderSizePixel = 0
+    Title.Parent = Frame
+
+    local TitleCorner = Instance.new("UICorner")
+    TitleCorner.CornerRadius = UDim.new(0, 10)
+    TitleCorner.Parent = Title
+
+    -- Drag support for touch
+    local dragging, dragStart, startPos
+    Title.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = Frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            Frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+
+    local function makeButton(name, text, yOffset, color)
+        local btn = Instance.new("TextButton")
+        btn.Name = name
+        btn.Size = UDim2.new(1, -16, 0, 32)
+        btn.Position = UDim2.new(0, 8, 0, yOffset)
+        btn.BackgroundColor3 = color or Color3.fromRGB(45, 45, 55)
+        btn.Text = text
+        btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        btn.Font = Enum.Font.SourceSansBold
+        btn.TextSize = 14
+        btn.BorderSizePixel = 0
+        btn.Parent = Frame
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = btn
+        return btn
+    end
+
+    -- Up Button
+    local UpBtn = makeButton("UpBtn", "▲ Ascend (Fly Up)", 36, Color3.fromRGB(40, 90, 150))
+    UpBtn.InputBegan:Connect(function() Ascending = true end)
+    UpBtn.InputEnded:Connect(function() Ascending = false end)
+
+    -- Down Button
+    local DownBtn = makeButton("DownBtn", "▼ Descend (Fly Down)", 74, Color3.fromRGB(40, 90, 150))
+    DownBtn.InputBegan:Connect(function() Descending = true end)
+    DownBtn.InputEnded:Connect(function() Descending = false end)
+
+    -- Speed Switcher
+    local SpeedBtn = makeButton("SpeedBtn", "Speed: Normal (24)", 112, Color3.fromRGB(50, 50, 65))
+    SpeedBtn.MouseButton1Click:Connect(function()
+        if FlySpeed == 24 then
+            FlySpeed = 50
+            SpeedBtn.Text = "Speed: Fast (50)"
+        elseif FlySpeed == 50 then
+            FlySpeed = 100
+            SpeedBtn.Text = "Speed: Max (100)"
+        else
+            FlySpeed = 24
+            SpeedBtn.Text = "Speed: Normal (24)"
+        end
+    end)
+
+    -- Stop Button
+    local StopBtn = makeButton("StopBtn", "✕ Stop Ascend", 150, Color3.fromRGB(150, 45, 45))
+    StopBtn.MouseButton1Click:Connect(function()
+        StopGojoAscend()
+    end)
+end
+
+-- [[ Stop & Clean Up ]] --
+function StopGojoAscend()
+    IsRunning = false
+    Ascending = false
+    Descending = false
+
+    if HeartbeatConn then HeartbeatConn:Disconnect() HeartbeatConn = nil end
+    if SteppedConn then SteppedConn:Disconnect() SteppedConn = nil end
+    if MobileGui then MobileGui:Destroy() MobileGui = nil end
+    if AnchorPart then AnchorPart:Destroy() AnchorPart = nil end
+
+    AlignmentUpdaters = {}
+
+    local char = LocalPlayer.Character
+    if char and char:FindFirstChild("HumanoidRootPart") then
+        char.HumanoidRootPart.Anchored = false
+    end
+
+    notify("Gojo Ascend", "Animation stopped.")
+end
+
+-- [[ Main Gojo Ascend Implementation (100% FE) ]] --
+function StartGojoAscend()
+    local Character = LocalPlayer.Character
+    if not Character then return notify("Error", "Character not found!") end
+
+    local Humanoid = Character:FindFirstChildOfClass("Humanoid")
+    if not Humanoid then return notify("Error", "Humanoid not found!") end
+
+    if Humanoid.RigType ~= Enum.HumanoidRigType.R6 then
+        return notify("R6 Required", "This animation requires an R6 avatar!")
+    end
+
+    StopGojoAscend()
+    IsRunning = true
+
+    local HRP = Character:WaitForChild("HumanoidRootPart")
+    local Torso = Character:WaitForChild("Torso")
+    local Head = Character:WaitForChild("Head")
+    local LeftArm = Character:WaitForChild("Left Arm")
+    local RightArm = Character:WaitForChild("Right Arm")
+    local LeftLeg = Character:WaitForChild("Left Leg")
+    local RightLeg = Character:WaitForChild("Right Leg")
+
+    -- Disable default animation script
+    local animateScript = Character:FindFirstChild("Animate")
+    if animateScript then animateScript.Disabled = true end
+
+    -- Destroy real joints so physics constraints drive the limbs
+    for _, motor in ipairs(Character:GetDescendants()) do
+        if motor:IsA("Motor6D") and motor.Name ~= "RootJoint" then
+            motor:Destroy()
+        end
+    end
+
+    -- Anchor HRP as flight base reference
+    HRP.Anchored = true
+    HRP.CFrame = HRP.CFrame + Vector3.new(0, FloatHeight, 0)
+
+    -- Anchor reference part for attachments
+    AnchorPart = Instance.new("Part")
+    AnchorPart.Name = "Gojo_FE_Anchor"
+    AnchorPart.Anchored = true
+    AnchorPart.CanCollide = false
+    AnchorPart.Transparency = 1
+    AnchorPart.CFrame = HRP.CFrame
+    AnchorPart.Parent = workspace
+
+    -- Create FE Physics Alignments for each body part
+    AlignmentUpdaters["Torso"] = CreateAlignment(Torso, AnchorPart)
+    AlignmentUpdaters["Head"] = CreateAlignment(Head, AnchorPart)
+    AlignmentUpdaters["Right Arm"] = CreateAlignment(RightArm, AnchorPart)
+    AlignmentUpdaters["Left Arm"] = CreateAlignment(LeftArm, AnchorPart)
+    AlignmentUpdaters["Right Leg"] = CreateAlignment(RightLeg, AnchorPart)
+    AlignmentUpdaters["Left Leg"] = CreateAlignment(LeftLeg, AnchorPart)
+
+    -- Re-align hats to the head
+    for _, acc in ipairs(Character:GetChildren()) do
+        if acc:IsA("Accessory") and acc:FindFirstChild("Handle") then
+            local handle = acc.Handle
+            for _, w in ipairs(handle:GetChildren()) do
+                if w:IsA("Weld") or w:IsA("WeldConstraint") then w:Destroy() end
+            end
+            AlignmentUpdaters[acc.Name] = CreateAlignment(handle, AnchorPart)
+        end
+    end
+
+    -- Create Mobile Control GUI
+    CreateMobileControls()
+    notify("Gojo Ascend (FE)", "Gojo floating mode activated!")
+
+    -- Stepped Loop: Enforce simulation radius and disable collisions
+    SteppedConn = RunService.Stepped:Connect(function()
+        if not IsRunning or not Character.Parent then return end
+
+        pcall(function()
+            settings().Physics.AllowSleep = false
+            sethidden(LocalPlayer, "SimulationRadius", math.huge)
+            sethidden(LocalPlayer, "MaximumSimulationRadius", math.huge)
+        end)
+
+        for _, part in ipairs(Character:GetChildren()) do
+            if part:IsA("BasePart") then
+                part.CanCollide = false
+            end
+        end
+    end)
+
+    -- Heartbeat Loop: Flight controls, CFrame pose math & FE physics update
+    HeartbeatConn = RunService.Heartbeat:Connect(function(deltaTime)
+        if not IsRunning or not Character.Parent or not HRP.Parent then
+            StopGojoAscend()
+            return
+        end
+
+        local t = tick()
+
+        -- [[ Mobile Thumbstick & Keyboard Flight ]] --
+        local moveDir = Humanoid.MoveDirection
+        local camera = workspace.CurrentCamera
+        local camCF = camera and camera.CFrame or CFrame.new()
+
+        local moveVector = Vector3.zero
+        if moveDir.Magnitude > 0 then
+            local forward = Vector3.new(camCF.LookVector.X, 0, camCF.LookVector.Z).Unit
+            local right = Vector3.new(camCF.RightVector.X, 0, camCF.RightVector.Z).Unit
+            moveVector = (forward * -moveDir.Z + right * moveDir.X) * (FlySpeed * deltaTime)
+        end
+
+        local verticalDelta = 0
+        if Ascending or UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+            verticalDelta = VerticalSpeed * deltaTime
+        elseif Descending or UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then
+            verticalDelta = -VerticalSpeed * deltaTime
+        end
+
+        local floatBob = math.sin(t * 2) * 0.04
+        local lookRotation = CFrame.Angles(0, math.atan2(-camCF.LookVector.X, -camCF.LookVector.Z) + math.pi, 0)
+
+        HRP.CFrame = CFrame.new(HRP.Position + moveVector + Vector3.new(0, verticalDelta + floatBob, 0)) * lookRotation
+        AnchorPart.CFrame = HRP.CFrame
+
+        -- [[ Gojo's Honored One Pose Calculations ]] --
+        -- 1. Torso: Arched slightly backward
+        local torsoCF = HRP.CFrame * CFrame.new(0, 0, 0) * CFrame.Angles(math.rad(-12 + math.sin(t * 1.5) * 2), 0, math.rad(math.sin(t * 1.2) * 2))
+
+        -- 2. Head: Tilted upwards towards the heavens
+        local headCF = torsoCF * CFrame.new(0, 1.45, 0.2) * CFrame.Angles(math.rad(32 + math.sin(t * 2) * 3), math.rad(math.sin(t * 1.5) * 4), math.rad(5))
+
+        -- 3. Right Arm: Pointing upwards/bent gracefully in the "Honored One" gesture
+        local rightArmCF = torsoCF * CFrame.new(1.35, 0.55 + math.sin(t * 2) * 0.05, -0.2) 
+            * CFrame.Angles(math.rad(130 + math.sin(t * 2) * 4), math.rad(-15), math.rad(22))
+
+        -- 4. Left Arm: Draped loosely at the side
+        local leftArmCF = torsoCF * CFrame.new(-1.4, 0.15 + math.cos(t * 2) * 0.05, 0.1) 
+            * CFrame.Angles(math.rad(-22 + math.sin(t * 2) * 4), math.rad(10), math.rad(-28 + math.cos(t * 2) * 4))
+
+        -- 5. Right Leg: Dangling straight back
+        local rightLegCF = torsoCF * CFrame.new(0.55, -1.85 + math.sin(t * 2) * 0.04, 0.25) 
+            * CFrame.Angles(math.rad(-12 + math.cos(t * 2) * 3), math.rad(4), math.rad(6))
+
+        -- 6. Left Leg: Knee bent gracefully in hover
+        local leftLegCF = torsoCF * CFrame.new(-0.55, -1.45 + math.sin(t * 2) * 0.04, -0.3) 
+            * CFrame.Angles(math.rad(38 + math.sin(t * 2) * 3), math.rad(-6), math.rad(-6))
+
+        -- [[ Update FE Physics Targets ]] --
+        if AlignmentUpdaters["Torso"] then AlignmentUpdaters["Torso"](torsoCF) end
+        if AlignmentUpdaters["Head"] then AlignmentUpdaters["Head"](headCF) end
+        if AlignmentUpdaters["Right Arm"] then AlignmentUpdaters["Right Arm"](rightArmCF) end
+        if AlignmentUpdaters["Left Arm"] then AlignmentUpdaters["Left Arm"](leftArmCF) end
+        if AlignmentUpdaters["Right Leg"] then AlignmentUpdaters["Right Leg"](rightLegCF) end
+        if AlignmentUpdaters["Left Leg"] then AlignmentUpdaters["Left Leg"](leftLegCF) end
+
+        -- [[ Replicate Hats to Head Target ]] --
+        for _, acc in ipairs(Character:GetChildren()) do
+            if acc:IsA("Accessory") and AlignmentUpdaters[acc.Name] then
+                AlignmentUpdaters[acc.Name](headCF)
+            end
+        end
+
+        -- [[ FE Netless Velocity Assertion ]] --
+        for _, part in ipairs(Character:GetChildren()) do
+            if part:IsA("BasePart") then
+                part.Velocity = netlessVelocity
+                if part:FindFirstChild("AssemblyLinearVelocity") or pcall(function() return part.AssemblyLinearVelocity end) then
+                    part.AssemblyLinearVelocity = netlessVelocity
+                end
+            end
+        end
+    end)
+
+    -- Auto-cleanup on death
+    Humanoid.Died:Connect(function()
+        StopGojoAscend()
+    end)
+end
+
+return Plugin
